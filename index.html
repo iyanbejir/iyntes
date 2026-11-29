@@ -809,12 +809,24 @@
     });
     pl.addEventListener('timeupdate', updateMusicProgress);
     pl.addEventListener('loadedmetadata', updateMusicProgress);
+    pl.addEventListener('playing', () => { errorStreak = 0; pl._retrySrc = null; });
     pl.addEventListener('error', () => {
       if (pl !== activePlayer() || !pl.getAttribute('data-src')) return;
+      const src = pl.getAttribute('data-src');
+      const code = pl.error ? pl.error.code : 0; // 1=dibatalkan 2=jaringan 3=decode 4=sumber tidak didukung/ditolak
+      // Coba ulang SEKALI dulu (URL YouTube bisa kadaluwarsa / koneksi putus sesaat)
+      if (pl._retrySrc !== src) {
+        pl._retrySrc = src;
+        pl.src = src + (src.indexOf('?') > -1 ? '&' : '?') + 'r=' + Date.now();
+        const pr = pl.play(); if (pr && pr.catch) pr.catch(() => {});
+        return;
+      }
+      pl._retrySrc = null;
       errorStreak++;
-      if (errorStreak >= getPlaylist().length) { errorStreak = 0; try { showToast('Semua lagu gagal dimuat', 'error'); } catch (e) {} return; }
-      try { showToast('Lagu gagal dimuat, lanjut ke berikutnya', 'error'); } catch (e) {}
-      nextTrack();
+      if (errorStreak >= getPlaylist().length) { errorStreak = 0; try { showToast('Semua lagu gagal dimuat (kode ' + code + ')', 'error'); } catch (e) {} return; }
+      try { showToast('Lagu gagal dimuat (kode ' + code + '), lanjut ke berikutnya', 'error'); } catch (e) {}
+      // Lanjut TANPA mereset errorStreak (playIndex mereset, jadi bisa looping selamanya)
+      userPausedManually = false; loadItem(currentIndex + 1); updateMusicUI(); _tryPlayMusic();
     });
   });
 
