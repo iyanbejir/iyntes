@@ -825,6 +825,13 @@
       errorStreak++;
       if (errorStreak >= getPlaylist().length) { errorStreak = 0; try { showToast('Semua lagu gagal dimuat (kode ' + code + ')', 'error'); } catch (e) {} return; }
       try { showToast('Lagu gagal dimuat (kode ' + code + '), lanjut ke berikutnya', 'error'); } catch (e) {}
+      // Diagnosa: ambil pesan error asli dari server untuk lagu yang gagal
+      if (src.indexOf('/api/ytm-audio') === 0) {
+        fetch(src + '&_d=' + Date.now(), { headers: { Range: 'bytes=0-1' } })
+          .then(r => r.ok ? 'server OK (' + r.status + ', ' + r.headers.get('content-type') + ')' : r.text().then(t => r.status + ' ' + t.slice(0, 200)))
+          .catch(e => 'fetch gagal: ' + e.message)
+          .then(msg => { try { showToast(msg, 'error'); } catch (e) {} console.log('YTM gagal', src, msg); });
+      }
       // Lanjut TANPA mereset errorStreak (playIndex mereset, jadi bisa looping selamanya)
       userPausedManually = false; loadItem(currentIndex + 1); updateMusicUI(); _tryPlayMusic();
     });
