@@ -13,13 +13,17 @@ const CLIENTS = [
 ];
 const cache = new Map(); // id -> {url, mime, ua, exp}
 
+
+// Vercel: kasih waktu lebih longgar supaya resolve + stream nggak keburu mati
+export const config = { maxDuration: 30 };
+
 async function tryClient(c, id) {
   const out = { client: c.name };
   try {
     const body = { context: { client: c.ctx, ...(c.embed ? { thirdParty: { embedUrl: 'https://www.youtube.com/' } } : {}) },
       videoId: id, contentCheckOk: true, racyCheckOk: true };
     const r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-      method: 'POST', signal: AbortSignal.timeout(12000),
+      method: 'POST', signal: AbortSignal.timeout(6000),
       headers: { 'Content-Type': 'application/json', 'User-Agent': c.ua, 'X-YouTube-Client-Name': c.id, 'X-YouTube-Client-Version': c.ver, Origin: 'https://www.youtube.com' },
       body: JSON.stringify(body) });
     out.http = r.status;
@@ -30,25 +34,28 @@ async function tryClient(c, id) {
     out.audioCount = fm.length;
     fm.sort((a, b) => ((b.mimeType.includes('mp4') ? 1 : 0) - (a.mimeType.includes('mp4') ? 1 : 0)) || (b.bitrate || 0) - (a.bitrate || 0));
     for (const f of fm.slice(0, 2)) {
-      const p = await fetch(f.url, { headers: { Range: 'bytes=0-1', 'User-Agent': c.ua }, signal: AbortSignal.timeout(8000) });
+      const p = await fetch(f.url, { headers: { Range: 'bytes=0-1', 'User-Agent': c.ua }, signal: AbortSignal.timeout(5000) });
       out.probe = p.status;
       if (p.status === 200 || p.status === 206) {
-        return { ok: { url: f.url, mime: f.mimeType.split(';')[0], ua: c.ua, exp: Date.now() + 2 * 3600e3, client: c.name }, out };
+        return { url: f.url, mime: f.mimeType.split(';')[0], ua: c.ua, exp: Date.now() + 2 * 3600e3, client: c.name, out };
       }
     }
   } catch (e) { out.error = String(e?.message || e).slice(0, 120); }
-  return { out };
+  const err = new Error('client gagal'); err.out = out; throw err;
 }
 
+// Semua klien dicoba PARALEL, yang pertama berhasil menang (jauh lebih cepat dari berurutan)
 async function resolve(id, force, log) {
   const c = cache.get(id);
   if (!force && c && c.exp > Date.now()) return c;
-  for (const cl of CLIENTS) {
-    const { ok, out } = await tryClient(cl, id);
-    log.push(out);
-    if (ok) { cache.set(id, ok); if (cache.size > 100) cache.delete(cache.keys().next().value); return ok; }
+  try {
+    const ok = await Promise.any(CLIENTS.map((cl) => tryClient(cl, id).then((r) => { log.push(r.out); return r; }, (e) => { log.push(e.out); throw e; })));
+    cache.set(id, ok);
+    if (cache.size > 100) cache.delete(cache.keys().next().value);
+    return ok;
+  } catch {
+    throw new Error('Semua klien YouTube ditolak');
   }
-  throw new Error('Semua klien YouTube ditolak');
 }
 
 export default async function handler(req, res) {
@@ -60,21 +67,32 @@ export default async function handler(req, res) {
       try { await resolve(id, true, log); } catch (e) { return res.status(502).json({ status: false, message: e.message, log }); }
       return res.json({ status: true, log });
     }
+
     const m = /bytes=(\d+)-(\d*)/.exec(req.headers.range || 'bytes=0-') || [];
     const start = Number(m[1] || 0);
     const end = m[2] ? Number(m[2]) : start + 2 * 1024 * 1024 - 1;
+
+    const ac = new AbortController();
+    res.on('close', () => ac.abort());
+    const go = (x) => fetch(x.url, { headers: { Range: `bytes=${start}-${end}`, 'User-Agent': x.ua }, signal: ac.signal });
+
+    // Coba cache dulu, kalau gagal apa pun -> resolve ulang paksa, coba maksimal 2 kali
     let e = await resolve(id, false, log);
-    const go = (x) => fetch(x.url, { headers: { Range: `bytes=${start}-${end}`, 'User-Agent': x.ua } });
-    let up = await go(e);
-    if (up.status === 403 || up.status === 410) { e = await resolve(id, true, log); up = await go(e); }
-    if (!up.ok && up.status !== 206) return res.status(502).json({ status: false, message: `Upstream ${up.status}`, log });
-    res.status(206);
+    let up = await go(e).catch(() => null);
+    for (let i = 0; i < 2 && (!up || !(up.ok || up.status === 206)); i++) {
+      e = await resolve(id, true, log);
+      up = await go(e).catch(() => null);
+    }
+    if (!up || !(up.ok || up.status === 206)) return res.status(502).json({ status: false, message: `Upstream ${up?.status ?? 'putus'}`, log });
+
+    // Kalau YouTube balas 200 (abaikan Range), jujur kirim 200, jangan pura-pura 206
+    res.status(up.status === 206 ? 206 : 200);
     res.setHeader('Content-Type', e.mime);
     res.setHeader('Accept-Ranges', 'bytes');
     const cr = up.headers.get('content-range'); if (cr) res.setHeader('Content-Range', cr);
     const cl = up.headers.get('content-length'); if (cl) res.setHeader('Content-Length', cl);
     res.setHeader('Cache-Control', 'private, max-age=3600');
-    Readable.fromWeb(up.body).pipe(res);
+    Readable.fromWeb(up.body).on('error', () => res.end()).pipe(res);
   } catch (err) {
     if (!res.headersSent) res.status(500).json({ status: false, message: err.message, log });
   }
