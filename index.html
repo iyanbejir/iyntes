@@ -372,6 +372,7 @@
 
   <!-- Audio Element -->
   <audio id="bg-music" preload="auto" playsinline></audio>
+  <div id="yt-host" style="position:fixed;right:0;bottom:0;width:200px;height:200px;opacity:0.01;pointer-events:none;z-index:-1;overflow:hidden"><div id="yt-frame"></div></div>
 
   <!-- ═══════════ LOGIN ═══════════ -->
   <div id="login-screen" class="hidden fixed inset-0 z-[500] w-[100vw] h-[100dvh] fade-in overflow-hidden flex flex-col justify-center p-8 bg-black/90">
@@ -785,8 +786,96 @@
   // ── Lagu YouTube Music diputar lewat <audio> biasa (stream via /api/ytm-audio).
   //    Elemen <audio> yang SAMA dipakai untuk semua lagu supaya lanjut otomatis tetap jalan
   //    saat layar mati / aplikasi di latar belakang (iframe YouTube tidak bisa begitu). ──
-  const ytShim = bgMusic;
-  ytShim.ensure = function () {};
+  // Lagu YouTube diputar lewat pemutar embed resmi YouTube (jalan di HP pengguna, bukan di server).
+  // Dibungkus agar punya antarmuka mirip <audio> sehingga sisa kode player tidak perlu diubah.
+  const ytShim = (() => {
+    const L = {}, attrs = {};
+    let yp = null, apiState = 0, vid = null, needLoad = false, ticker = null, meta = false, paused = true, waiters = [], playWaiters = [];
+    const self = { isYT: true, error: null, playbackRate: 1 };
+    const emit = (n) => (L[n] || []).slice().forEach(f => { try { f.call(self, { type: n }); } catch (e) {} });
+    const startTick = () => { if (!ticker) ticker = setInterval(() => emit('timeupdate'), 250); };
+    const stopTick = () => { if (ticker) { clearInterval(ticker); ticker = null; } };
+    const ready = () => !!(yp && yp.__ready);
+    const whenReady = (fn) => { if (ready()) fn(); else { waiters.push(fn); ensure(); } };
+    const failAll = (err) => { const w = playWaiters; playWaiters = []; w.forEach(x => x.no(err)); };
+    function fail() {
+      self.error = { code: 4 }; paused = true; stopTick();
+      failAll(Object.assign(new Error('yt'), { name: 'AbortError' }));
+      emit('error');
+    }
+    function onState(e) {
+      const st = e.data;
+      if (st === 1) {
+        paused = false; startTick();
+        if (!meta) { meta = true; emit('loadedmetadata'); }
+        emit('play'); emit('playing');
+        const w = playWaiters; playWaiters = []; w.forEach(x => x.ok());
+      } else if (st === 2) { paused = true; stopTick(); emit('pause'); }
+      else if (st === 0) { paused = true; stopTick(); emit('ended'); }
+    }
+    function ensure() {
+      if (yp || apiState === 1) return;
+      apiState = 1;
+      const mk = () => {
+        yp = new YT.Player('yt-frame', {
+          width: '200', height: '200',
+          playerVars: { playsinline: 1, controls: 0, disablekb: 1, fs: 0, rel: 0, iv_load_policy: 3, origin: location.origin },
+          events: {
+            onReady: () => { yp.__ready = true; apiState = 2; const w = waiters; waiters = []; w.forEach(f => f()); },
+            onStateChange: onState,
+            onError: fail
+          }
+        });
+      };
+      if (window.YT && YT.Player) mk();
+      else {
+        const prev = window.onYouTubeIframeAPIReady;
+        window.onYouTubeIframeAPIReady = () => { try { prev && prev(); } catch (e) {} mk(); };
+        const sc = document.createElement('script');
+        sc.src = 'https://www.youtube.com/iframe_api'; sc.async = true;
+        sc.onerror = () => { apiState = 0; fail(); };
+        document.head.appendChild(sc);
+      }
+    }
+    Object.defineProperties(self, Object.getOwnPropertyDescriptors({
+      ensure,
+      load() {},
+      addEventListener(n, f) { (L[n] = L[n] || []).push(f); },
+      removeEventListener(n, f) { L[n] = (L[n] || []).filter(x => x !== f); },
+      getAttribute(k) { return k in attrs ? attrs[k] : null; },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      removeAttribute(k) { delete attrs[k]; },
+      play() {
+        return new Promise((resolve, reject) => {
+          if (ready() && !needLoad && yp.getPlayerState && yp.getPlayerState() === 1) return resolve();
+          const w = { ok: () => { clearTimeout(w.t); resolve(); }, no: (e) => { clearTimeout(w.t); reject(e); } };
+          // kalau 8 detik belum jalan (biasanya autoplay diblokir), anggap perlu tap pengguna
+          w.t = setTimeout(() => { playWaiters = playWaiters.filter(x => x !== w); reject(Object.assign(new Error('autoplay'), { name: 'NotAllowedError' })); }, 8000);
+          playWaiters.push(w);
+          whenReady(() => {
+            try {
+              if (needLoad && vid) { needLoad = false; meta = false; yp.loadVideoById(vid); }
+              else yp.playVideo();
+            } catch (e) { w.no(e); }
+          });
+        });
+      },
+      pause() { if (ready() && !needLoad) { try { yp.pauseVideo(); } catch (e) {} } },
+      get paused() { return paused; },
+      get duration() { if (!ready() || needLoad) return NaN; try { return yp.getDuration() || NaN; } catch (e) { return NaN; } },
+      get currentTime() { if (!ready() || needLoad) return 0; try { return yp.getCurrentTime() || 0; } catch (e) { return 0; } },
+      set currentTime(v) { if (!ready() || needLoad) return; try { yp.seekTo(Math.max(0, v), true); } catch (e) {} },
+      get readyState() { return ready() && !needLoad ? 4 : 0; },
+      get src() { return attrs.src || ''; },
+      set src(u) {
+        attrs.src = String(u);
+        const m = /[?&]id=([\w-]{6,20})/.exec(String(u));
+        vid = m ? m[1] : null; needLoad = true; meta = false; paused = true; self.error = null;
+        if (!vid) setTimeout(fail, 0);
+      }
+    }));
+    return self;
+  })();
 
   // ── Event kedua player: hanya player aktif yang dihitung ──
   Array.from(new Set([bgMusic, origAudio, ytShim])).forEach(pl => {
@@ -813,9 +902,9 @@
     pl.addEventListener('error', () => {
       if (pl !== activePlayer() || !pl.getAttribute('data-src')) return;
       const src = pl.getAttribute('data-src');
-      const code = pl.error ? pl.error.code : 0; // 1=dibatalkan 2=jaringan 3=decode 4=sumber tidak didukung/ditolak
-      // Coba ulang SEKALI dulu (URL YouTube bisa kadaluwarsa / koneksi putus sesaat)
-      if (pl._retrySrc !== src) {
+      const code = pl.error ? pl.error.code : 0;
+      // Untuk <audio> biasa: coba ulang SEKALI dulu (koneksi putus sesaat)
+      if (!pl.isYT && pl._retrySrc !== src) {
         pl._retrySrc = src;
         pl.src = src + (src.indexOf('?') > -1 ? '&' : '?') + 'r=' + Date.now();
         const pr = pl.play(); if (pr && pr.catch) pr.catch(() => {});
@@ -823,19 +912,9 @@
       }
       pl._retrySrc = null;
       errorStreak++;
-      if (errorStreak >= getPlaylist().length) { errorStreak = 0; try { showToast('Semua lagu gagal dimuat (kode ' + code + ')', 'error'); } catch (e) {} return; }
-      try { showToast('Lagu gagal dimuat (kode ' + code + '), lanjut ke berikutnya', 'error'); } catch (e) {}
-      // Diagnosa: ambil pesan error asli dari server untuk lagu yang gagal
-      if (src.indexOf('/api/ytm-audio') === 0) {
-        fetch(src + '&_d=' + Date.now(), { headers: { Range: 'bytes=0-1' } })
-          .then(r => r.ok ? 'server OK (' + r.status + ', ' + r.headers.get('content-type') + ')' : r.text().then(t => {
-            try { const j = JSON.parse(t); return r.status + ' ' + (j.log || []).filter(x => x.client !== 'TV_EMBED').map(x => x.client + ': ' + (x.playability || x.http || x.error) + (x.reason ? ' - ' + x.reason : '') + (x.probe ? ' probe ' + x.probe : '')).join(' | ') || j.message; }
-            catch (e) { return r.status + ' ' + t.slice(0, 200); }
-          }))
-          .catch(e => 'fetch gagal: ' + e.message)
-          .then(msg => { try { showToast(msg, 'error'); } catch (e) {} console.log('YTM gagal', src, msg); });
-      }
-      // Lanjut TANPA mereset errorStreak (playIndex mereset, jadi bisa looping selamanya)
+      if (errorStreak >= getPlaylist().length) { errorStreak = 0; try { showToast('Semua lagu gagal dimuat', 'error'); } catch (e) {} return; }
+      try { showToast(pl.isYT ? 'Lagu YouTube ini tidak bisa diputar, lanjut ke berikutnya' : 'Lagu gagal dimuat (kode ' + code + '), lanjut ke berikutnya', 'error'); } catch (e) {}
+      // Lanjut ke lagu berikutnya (lagu manual) TANPA mereset errorStreak
       userPausedManually = false; loadItem(currentIndex + 1); updateMusicUI(); _tryPlayMusic();
     });
   });
