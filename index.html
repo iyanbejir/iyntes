@@ -828,7 +828,10 @@
       // Diagnosa: ambil pesan error asli dari server untuk lagu yang gagal
       if (src.indexOf('/api/ytm-audio') === 0) {
         fetch(src + '&_d=' + Date.now(), { headers: { Range: 'bytes=0-1' } })
-          .then(r => r.ok ? 'server OK (' + r.status + ', ' + r.headers.get('content-type') + ')' : r.text().then(t => r.status + ' ' + t.slice(0, 200)))
+          .then(r => r.ok ? 'server OK (' + r.status + ', ' + r.headers.get('content-type') + ')' : r.text().then(t => {
+            try { const j = JSON.parse(t); return r.status + ' ' + (j.log || []).filter(x => x.client !== 'TV_EMBED').map(x => x.client + ': ' + (x.playability || x.http || x.error) + (x.reason ? ' - ' + x.reason : '') + (x.probe ? ' probe ' + x.probe : '')).join(' | ') || j.message; }
+            catch (e) { return r.status + ' ' + t.slice(0, 200); }
+          }))
           .catch(e => 'fetch gagal: ' + e.message)
           .then(msg => { try { showToast(msg, 'error'); } catch (e) {} console.log('YTM gagal', src, msg); });
       }
